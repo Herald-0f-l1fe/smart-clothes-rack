@@ -13,6 +13,11 @@
  *   6) Серво двигает всё как было, каретка возвращается на исходную.
  *   7) NEMA17 вращает пружину обратно, затем EN=HIGH.
  *
+ *   ВАЖНО: пока пружина НАТЯНУТА (сразу после «растянуть» до возврата),
+ *   NEMA держится под током: EN=LOW, мотор удерживает момент и не даёт
+ *   барабану раскрутиться обратно пружиной. EN снимается ТОЛЬКО при
+ *   возврате пружины (springDir<0), по таймауту, команде `s`/`f`.
+ *
  * Всё НЕБЛОКИРУЮЩЕЕ: delay() есть только в setup().
  *
  * --------------------------------------------------------------------------
@@ -36,6 +41,14 @@
  *   свободным, пока идут шаги (см. cabUpdate). Серво автоматически
  *   отцепляется после хода (servoMove()/servoIdleUpdate()).
  *
+ *   ДВИЖЕНИЕ КАРЕТКИ (28BYJ-48): неблокирующее, полушаговый режим, ТРАПЕЦИЯ —
+ *   мотор плавно разгоняется от CARRIAGE_STEP_DELAY_SLOW_US до
+ *   CARRIAGE_STEP_DELAY_FAST_US и плавно тормозит к концу серии. Период
+ *   шага пересчитывается на каждый шаг по расстоянию до ближайшего края
+ *   серии (cabStepDelayForNext). Время шага привязано к предыдущему шагу
+ *   (+= период), а не к nowUs — дрейф от дрожания loop() не копится.
+ *   carriagePos ведётся абсолютно (в шагах), все цели = target - carriagePos.
+ *
  * Ручные команды (Serial 9600, по одному символу):
  *   p    — состояние            r  — старт цикла вручную
  *   c    — сброс занятости      w  — "одежду повесили" вручную
@@ -56,13 +69,21 @@
 
 // ================== КОНСТАНТЫ ==================
 // --- NEMA17 = пружина (числа как в v4: 2000 шагов туда/обратно) ---
-static const long          SPRING_STRETCH_STEPS  = 1300;   // было 800 (как v4)
-static const long          SPRING_RETURN_STEPS   = 1300;   // было 800 (как v4)
+static const long          SPRING_STRETCH_STEPS  = 1000;   // было 800 (как v4)
+static const long          SPRING_RETURN_STEPS   = 1000;   // было 800 (как v4)
 static const unsigned int  SPRING_STEP_DELAY_US  = 2000;   // было 1500 (~500 шагов/с, как v4)
 static const unsigned long SPRING_TIMEOUT_MS     = 30000UL; // 2000 шагов * 2 мс ~= 4 с, запас
 
 // --- 28BYJ-48 (каретка) ---
-static const unsigned int  CARRIAGE_STEP_DELAY_US = 2500;
+// Движение с разгоном/торможением (трапеция). Период шага меняется от
+// CARRIAGE_STEP_DELAY_SLOW_US (медленно, на старте/финише) до
+// CARRIAGE_STEP_DELAY_FAST_US (крейсерская скорость), меняясь на
+// CARRIAGE_RAMP_STEP_US за каждый шаг. На коротких сериях (SPREAD_STEPS)
+// трапеция автоматически сужается — мотор всё равно не «рвёт с места».
+static const unsigned int  CARRIAGE_STEP_DELAY_SLOW_US = 4000;  // старт/стоп (мкс/шаг)
+static const unsigned int  CARRIAGE_STEP_DELAY_FAST_US = 1800;  // крейсер   (мкс/шаг)
+static const unsigned int  CARRIAGE_RAMP_STEP_US       = 120;   // прирост скорости за шаг
+static const unsigned int  CARRIAGE_MIN_RUN_STEPS      = 6;     // < этого — без разгона, равномерно
 
 // --- Геометрия каретки (в шагах); 0 — все крючки сжаты ---
 static const long HOOK_STEP_STEP = 400;    // шаг между крючками
@@ -136,9 +157,11 @@ static const uint8_t CAB_SEQ[8][4] = {
   {0,0,1,0}, {0,0,1,1}, {0,0,0,1}, {1,0,0,1}
 };
 uint8_t       cabSeqIdx     = 0;
-long          cabStepsLeft  = 0;   // + = влево, - = вправо
+long          cabStepsLeft  = 0;   // + = влево, - = вправо (сколько ещё осталось)
+long          cabStepsTotal = 0;   // полная длина текущей серии (для трапеции)
 long          cabStepsDone  = 0;
 unsigned long cabLastStepUs = 0;
+unsigned long cabCurDelayUs = 0;   // текущий период шага (мкс) — «скорость»
 #endif
 long          carriagePos   = 0;   // логическая позиция каретки
 
@@ -248,10 +271,15 @@ void springUpdate(unsigned long now, unsigned long nowUs) {
     springStepsDone++;
     springOffset += springDir;
     if (springStepsDone >= springStepsLeft) {
-      nemaEnable(false);
       springMoving = false;
+      // ВАЖНО: после РАСТЯЖЕНИЯ (springDir>0) мотор НЕ обесточиваем!
+      // Пружина натянута — без тока барабан раскрутит сам себя обратно.
+      // Держим EN=LOW (удерживающий момент) весь цикл, пока пружина натянута.
+      // Обесточиваем только при ВОЗВРАТЕ (springDir<0), когда натяжения нет.
+      if (springDir < 0) nemaEnable(false);
       Serial.print(F(" >> NEMA пружина: готово, смещение="));
       Serial.println(springOffset);
+      if (springDir > 0) Serial.println(F("    (EN=LOW — держу момент, пружина натянута)"));
       beep(1100, 80);
     }
   }
@@ -273,6 +301,38 @@ void cabAllLow() {
   digitalWrite(IN4, LOW);
 }
 
+// --- Профиль скорости: трапеция ускорения/торможения --------------------
+// Возвращает период (мкс) для шага, который сейчас собираемся сделать.
+// Считаем «сколько шагов ещё осталось» (rest = |cabStepsLeft|):
+//   * на разгоне:   rest близко к total  -> период большой (медленно)
+//   * в середине:   -> CARRIAGE_STEP_DELAY_FAST_US (крейсер)
+//   * на торможении: rest мало            -> период снова растёт (медленно)
+// Профиль симметричный: сколько уже прошли == сколько осталось до середины.
+unsigned long cabStepDelayForNext(bool left) {
+  long rest = left ? cabStepsLeft : -cabStepsLeft;   // шагов ещё сделать, >=1
+  long total = cabStepsTotal;
+  // Сколько шагов УЖЕ сделано в направлении движения.
+  long done = (long)cabStepsDone;
+
+  // Края трапеции: расстояние до ближайшего края серии (старт или финиш).
+  long toStart = done;                 // сколько пройдено с момента старта
+  long toEnd   = rest - 1;             // сколько останется ПОСЛЕ текущего шага
+  long edge    = toStart < toEnd ? toStart : toEnd;   // ближайший край
+
+  // Период = FAST + edge*RAMP, но не медленнее SLOW и не быстрее FAST.
+  long d = (long)CARRIAGE_STEP_DELAY_FAST_US
+         + edge * (long)CARRIAGE_RAMP_STEP_US;
+  if (d > (long)CARRIAGE_STEP_DELAY_SLOW_US) d = (long)CARRIAGE_STEP_DELAY_SLOW_US;
+  if (d < (long)CARRIAGE_STEP_DELAY_FAST_US) d = (long)CARRIAGE_STEP_DELAY_FAST_US;
+
+  // Очень короткая серия (короче 2*MIN_RUN) — трапеция не влезает,
+  // едем с усреднённым периодом, чтобы не «дёргать» мотор вперёд-назад.
+  if (total < 2L * (long)CARRIAGE_MIN_RUN_STEPS) {
+    d = ((long)CARRIAGE_STEP_DELAY_FAST_US + (long)CARRIAGE_STEP_DELAY_SLOW_US) / 2L;
+  }
+  return (unsigned long)d;
+}
+
 void cabStart(long steps) {
   // Сначала освобождаем Timer1 (detach серво), ПОТОМ ставим отсчёт шагов:
   // gate.write()+detach() занимают время, и если поставить cabLastStepUs
@@ -280,8 +340,11 @@ void cabStart(long steps) {
   // и на обратном ходе, где серии в цикле короткие).
   if (steps != 0) servoReleaseNow();
   cabStepsLeft  = steps;
+  cabStepsTotal = (steps >= 0 ? steps : -steps);
   cabStepsDone  = 0;
+  // Первый шаг делаем не раньше момента старта; но не «в прошлом».
   cabLastStepUs = micros();
+  cabCurDelayUs = cabStepDelayForNext(steps > 0);
 }
 
 bool cabBusy() { return cabStepsLeft != 0; }
@@ -294,9 +357,18 @@ void cabUpdate(unsigned long nowUs) {
   // каждую итерацию шага (cabStart уже отцепил, но подстрахуемся).
   if (gateAttached) servoDetachAndIdle();
 
-  if (nowUs - cabLastStepUs < (unsigned long)CARRIAGE_STEP_DELAY_US) return;
+  if (nowUs - cabLastStepUs < cabCurDelayUs) return;
 
-  cabLastStepUs = nowUs;
+  // Следующий период считаем ДО шага (от текущего rest), чтобы он был
+  // валиден для только что принятого решения. Небольшая «прилипающая»
+  // поправка: cabLastStepUs += период (а не = nowUs), чтобы период не
+  // разъезжался от дрожания loop() — дрейф не копится.
+  cabLastStepUs += cabCurDelayUs;
+  // Защита от «убегания в прошлое», если loop() сильно тормозил.
+  if ((long)(nowUs - cabLastStepUs) > (long)CARRIAGE_STEP_DELAY_SLOW_US) {
+    cabLastStepUs = nowUs;
+  }
+
   bool left = (cabStepsLeft > 0);
   cabSeqIdx = left ? (uint8_t)((cabSeqIdx + 7) & 7) : (uint8_t)((cabSeqIdx + 1) & 7);
   cabApply(cabSeqIdx);
@@ -309,7 +381,12 @@ void cabUpdate(unsigned long nowUs) {
   // и на ULN2003 часть индикаторов горит в покое.
   if (cabStepsLeft == 0) {
     cabAllLow();
+    cabCurDelayUs = 0;
+    return;
   }
+
+  // Пересчитываем период для СЛЕДУЮЩЕГО шага (трапеция).
+  cabCurDelayUs = cabStepDelayForNext(left);
 }
 #else
 void cabApply(uint8_t) {}
@@ -318,6 +395,15 @@ void cabStart(long) {}
 bool cabBusy() { return false; }
 void cabUpdate(unsigned long) {}
 #endif
+
+// Текущая скорость каретки: 0 = стоит, иначе мкс на шаг (<100000 мкс).
+unsigned long cabCurDelay() {
+#if USE_28BYJ
+  return cabCurDelayUs;
+#else
+  return 0;
+#endif
+}
 
 // ================== СЕРВО ==================
 void servoAttach() {
@@ -455,8 +541,12 @@ void printPending() {
   Serial.print(cabStepsDone);
   Serial.print(F(" cabIdx="));
   Serial.print(cabSeqIdx);
-  Serial.print(F("  springOffset="));
+  Serial.print(F(" cabDelay="));
+  Serial.print(cabCurDelay());
+  Serial.print(F("us  springOffset="));
   Serial.print(springOffset);
+  Serial.print(F(" EN="));
+  Serial.print(digitalRead(ena) == LOW ? F("ВКЛ(держит)") : F("выкл"));
   Serial.print(F("  PIR="));
   Serial.print(pirConfirmed() ? F("ДВИЖЕНИЕ") : F("тишина"));
   Serial.print(F(" ("));
